@@ -7,6 +7,7 @@
 		":rebaseStalePrs",
 		// groups all ESLint-related dependency upgrades into a single PR
 		"group:linters",
+		"github>humanwhocodes/.github:renovate-automerge",
 	],
 	packageRules: [
 		// only send upgrade for deps (from the npm registry) after they've been
@@ -15,11 +16,6 @@
 			matchDatasources: ["npm"],
 			matchDepTypes: ["dependencies"],
 			minimumReleaseAge: "30 days",
-		},
-		{
-			matchDatasources: ["npm"],
-			matchDepTypes: ["devDependencies"],
-			enabled: false,
 		},
 	],
 }
