@@ -9,6 +9,7 @@
 //-----------------------------------------------------------------------------
 
 import fs from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { Env } from "@humanwhocodes/env";
 import {
@@ -26,6 +27,11 @@ import {
 } from "./index.js";
 import { CrosspostMcpServer } from "./mcp-server.js";
 import { downloadImage } from "./util/download-image.js";
+import { authorizeTwitter } from "./util/twitter-auth.js";
+import {
+	readTwitterTokens,
+	writeTwitterTokens,
+} from "./util/twitter-token-file.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 //-----------------------------------------------------------------------------
@@ -72,6 +78,10 @@ const options = {
 	image: { type: stringType },
 	"image-url": { type: stringType },
 	"image-alt": { type: stringType },
+	"twitter-auth": { type: booleanType },
+	"twitter-refresh": { type: booleanType },
+	"twitter-token-file": { type: stringType },
+	"twitter-redirect-uri": { type: stringType },
 	help: { type: booleanType, short: "h" },
 	version: { type: booleanType, short: "v" },
 };
@@ -98,9 +108,34 @@ if (flags.image && flags["image-url"]) {
 	process.exit(1);
 }
 
+if (flags["twitter-auth"] && flags["twitter-refresh"]) {
+	console.error(
+		"Error: --twitter-auth and --twitter-refresh cannot be used together.",
+	);
+	process.exit(1);
+}
+
+if (
+	(flags["twitter-auth"] || flags["twitter-refresh"]) &&
+	(flags.mcp ||
+		flags.file ||
+		flags.image ||
+		flags["image-url"] ||
+		positionals.length > 0)
+) {
+	console.error(
+		"Error: --twitter-auth and --twitter-refresh cannot be used with --mcp or a message.",
+	);
+	process.exit(1);
+}
+
 if (
 	flags.help ||
-	(!flags.mcp && positionals.length === 0 && !flags.file) ||
+	(!flags.mcp &&
+		!flags["twitter-auth"] &&
+		!flags["twitter-refresh"] &&
+		positionals.length === 0 &&
+		!flags.file) ||
 	(!flags.twitter &&
 		!flags.mastodon &&
 		!flags.bluesky &&
@@ -111,7 +146,9 @@ if (
 		!flags.telegram &&
 		!flags.slack &&
 		!flags.nostr &&
-		!flags.mcp)
+		!flags.mcp &&
+		!flags["twitter-auth"] &&
+		!flags["twitter-refresh"])
 ) {
 	console.log('Usage: crosspost [options] ["Message to post."]');
 	console.log("--twitter, -t	Post to Twitter.");
@@ -129,6 +166,18 @@ if (
 	console.log("--image		The image file to upload with the message.");
 	console.log("--image-url	The URL of an image to upload with the message.");
 	console.log("--image-alt	Alt text for the image (default: filename).");
+	console.log(
+		"--twitter-auth	Authorize Twitter with OAuth 2.0 and save the tokens.",
+	);
+	console.log(
+		"--twitter-refresh	Refresh the saved Twitter OAuth 2.0 tokens without posting.",
+	);
+	console.log(
+		"--twitter-token-file	The file to store Twitter OAuth 2.0 tokens in.",
+	);
+	console.log(
+		"--twitter-redirect-uri	The callback URL for --twitter-auth (default: http://127.0.0.1:8787/callback).",
+	);
 	console.log("--help, -h	Show this message.");
 	console.log("--version, -v	Show version number.");
 	process.exit(1);
@@ -158,21 +207,170 @@ if (process.env.CROSSPOST_DOTENV) {
 const env = new Env();
 
 //-----------------------------------------------------------------------------
+// Authorize Twitter
+//-----------------------------------------------------------------------------
+
+if (flags["twitter-auth"]) {
+	const tokenFile =
+		flags["twitter-token-file"] || env.get("TWITTER_TOKEN_FILE");
+
+	if (!tokenFile) {
+		console.error(
+			"Error: --twitter-auth requires --twitter-token-file or TWITTER_TOKEN_FILE.",
+		);
+		process.exit(1);
+	}
+
+	try {
+		const tokens = await authorizeTwitter({
+			clientId: env.require("TWITTER_CLIENT_ID"),
+			clientSecret: env.get("TWITTER_CLIENT_SECRET") || undefined,
+			redirectUri: flags["twitter-redirect-uri"],
+			onAuthorizationUrl: url =>
+				console.error(
+					`Open this URL in your browser to authorize Twitter:\n${url}`,
+				),
+		});
+
+		await writeTwitterTokens(tokenFile, tokens);
+	} catch (error) {
+		const authError = /** @type {Error} */ (error);
+		console.error(`Error authorizing Twitter: ${authError.message}`);
+		process.exit(1);
+	}
+
+	console.log(`Twitter tokens saved to ${tokenFile}.`);
+	process.exit(0);
+}
+
+//-----------------------------------------------------------------------------
 // Determine which strategies to use
 //-----------------------------------------------------------------------------
 
 /** @type {Array<Strategy>} */
 const strategies = [];
 
-if (flags.twitter) {
-	strategies.push(
-		new TwitterStrategy({
+if (flags.twitter || flags["twitter-refresh"]) {
+	const tokenFile =
+		flags["twitter-token-file"] || env.get("TWITTER_TOKEN_FILE");
+	const accessToken = env.get("TWITTER_ACCESS_TOKEN");
+	const refreshToken = env.get("TWITTER_REFRESH_TOKEN");
+	const clientId = env.get("TWITTER_CLIENT_ID");
+	const clientSecret = env.get("TWITTER_CLIENT_SECRET");
+	const usesOAuth1 = [
+		"TWITTER_API_CONSUMER_KEY",
+		"TWITTER_API_CONSUMER_SECRET",
+		"TWITTER_ACCESS_TOKEN_KEY",
+		"TWITTER_ACCESS_TOKEN_SECRET",
+	].some(key => env.get(key));
+
+	if (
+		usesOAuth1 &&
+		(tokenFile || accessToken || refreshToken || clientId || clientSecret)
+	) {
+		console.error(
+			"Error: Cannot combine Twitter OAuth 1.0a and OAuth 2.0 credentials.",
+		);
+		process.exit(1);
+	}
+
+	if (
+		accessToken &&
+		(tokenFile || refreshToken || clientId || clientSecret)
+	) {
+		console.error(
+			"Error: TWITTER_ACCESS_TOKEN cannot be used with a Twitter token file, TWITTER_REFRESH_TOKEN, TWITTER_CLIENT_ID, or TWITTER_CLIENT_SECRET.",
+		);
+		process.exit(1);
+	}
+
+	if (
+		(refreshToken ||
+			clientId ||
+			clientSecret ||
+			flags["twitter-refresh"]) &&
+		!tokenFile
+	) {
+		console.error(
+			"Error: Twitter token refresh requires --twitter-token-file or TWITTER_TOKEN_FILE.",
+		);
+		process.exit(1);
+	}
+
+	/** @type {TwitterStrategy} */
+	let twitter;
+
+	if (tokenFile) {
+		let tokens;
+
+		try {
+			tokens = await readTwitterTokens(tokenFile);
+		} catch (error) {
+			const fileError = /** @type {Error} */ (error);
+			console.error(
+				`Error reading Twitter token file: ${fileError.message}`,
+			);
+			process.exit(1);
+		}
+
+		if (!tokens) {
+			if (!refreshToken) {
+				console.error(
+					`Error: Twitter token file not found: ${tokenFile}\nUse --twitter-auth to create it.`,
+				);
+				process.exit(1);
+			}
+
+			// TWITTER_REFRESH_TOKEN is only used until the token file exists
+			tokens = { refreshToken };
+		}
+
+		// a refresh token works only once, so make sure the new tokens can be
+		// saved before refreshing
+		try {
+			fs.accessSync(path.dirname(tokenFile), fs.constants.W_OK);
+		} catch (error) {
+			const accessError = /** @type {Error} */ (error);
+			console.error(
+				`Error: Twitter tokens cannot be saved: ${accessError.message}`,
+			);
+			process.exit(1);
+		}
+
+		twitter = new TwitterStrategy({
+			clientId: env.require("TWITTER_CLIENT_ID"),
+			clientSecret: clientSecret || undefined,
+			...tokens,
+			onTokenRefresh: refreshedTokens =>
+				writeTwitterTokens(tokenFile, refreshedTokens),
+		});
+	} else if (accessToken) {
+		twitter = new TwitterStrategy({ accessToken });
+	} else {
+		twitter = new TwitterStrategy({
 			apiConsumerKey: env.require("TWITTER_API_CONSUMER_KEY"),
 			apiConsumerSecret: env.require("TWITTER_API_CONSUMER_SECRET"),
 			accessTokenKey: env.require("TWITTER_ACCESS_TOKEN_KEY"),
 			accessTokenSecret: env.require("TWITTER_ACCESS_TOKEN_SECRET"),
-		}),
-	);
+		});
+	}
+
+	if (flags["twitter-refresh"]) {
+		try {
+			await twitter.refreshAccessToken();
+		} catch (error) {
+			const refreshError = /** @type {Error} */ (error);
+			console.error(
+				`Error refreshing Twitter tokens: ${refreshError.message}`,
+			);
+			process.exit(1);
+		}
+
+		console.log(`Twitter tokens refreshed and saved to ${tokenFile}.`);
+		process.exit(0);
+	}
+
+	strategies.push(twitter);
 }
 
 if (flags.mastodon) {

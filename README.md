@@ -61,12 +61,19 @@ const mastodon = new MastodonStrategy({
 	host: "mastodon.host",
 });
 
-// Note: OAuth app is required
+// Note: OAuth 2.0 app is required. Save the new tokens in onTokenRefresh
+// because Twitter replaces the refresh token every time it's used.
 const twitter = new TwitterStrategy({
-	accessTokenKey: "access-token-key",
-	accessTokenSecret: "access-token-secret",
-	apiConsumerKey: "api-consumer-key",
-	apiConsumerSecret: "api-consumer-secret",
+	clientId: "your-client-id",
+	clientSecret: "your-client-secret", // omit for public clients
+	refreshToken: "your-refresh-token",
+	// optional: the saved access token and its expiration time in milliseconds,
+	// so the token is only refreshed when it expires
+	accessToken: "your-access-token",
+	expiresAt: 1767225600000,
+	onTokenRefresh: async tokens => {
+		// save tokens.accessToken, tokens.refreshToken, and tokens.expiresAt
+	},
 });
 
 // Note: OAuth access token is required
@@ -202,6 +209,10 @@ Usage: crosspost [options] ["Message to post."]
 --image         The image file to upload with the message.
 --image-url     The URL of an image to upload with the message.
 --image-alt     Alt text for the image (default: filename).
+--twitter-auth  Authorize Twitter with OAuth 2.0 and save the tokens.
+--twitter-refresh  Refresh the saved Twitter OAuth 2.0 tokens without posting.
+--twitter-token-file  The file to store Twitter OAuth 2.0 tokens in.
+--twitter-redirect-uri  The callback URL for --twitter-auth (default: http://127.0.0.1:8787/callback).
 --help, -h      Show this message.
 --version, -v   Show version number.
 ```
@@ -233,7 +244,13 @@ npx @humanwhocodes/crosspost -t -m -b -f message.txt -i path/to/image.jpg
 
 Each strategy requires a set of environment variables in order to execute:
 
-- Twitter
+- Twitter (OAuth 2.0)
+    - `TWITTER_CLIENT_ID`
+    - `TWITTER_CLIENT_SECRET` (only for confidential clients)
+    - `TWITTER_TOKEN_FILE` (or `--twitter-token-file`)
+    - `TWITTER_REFRESH_TOKEN` (optional, only used when the token file doesn't exist)
+    - `TWITTER_ACCESS_TOKEN` (instead of all of the above, to post without refreshing)
+- Twitter (OAuth 1.0a)
     - `TWITTER_ACCESS_TOKEN_KEY`
     - `TWITTER_ACCESS_TOKEN_SECRET`
     - `TWITTER_API_CONSUMER_KEY`
@@ -339,7 +356,78 @@ Each strategy uses the service's preferred way of posting messages, so you'll ne
 
 ### Twitter
 
-To enable posting on Twitter, you'll need to create a free developer account and an OAuth application. Follow [these instructions](https://humanwhocodes.com/blog/2023/04/automating-tweets-v2-api/).
+To enable posting to Twitter, you'll need a developer account and an app that uses OAuth 2.0:
+
+1. Go to the [X Developer Console](https://developer.x.com/) and create an app.
+1. Set up user authentication with OAuth 2.0 and read and write permissions. Choose "Web App, Automated App or Bot" to get a client ID and a client secret (a confidential client), or "Native App" to get only a client ID (a public client).
+1. Add `http://127.0.0.1:8787/callback` as a callback URL.
+1. Set the `TWITTER_CLIENT_ID` environment variable and, for a confidential client, `TWITTER_CLIENT_SECRET`.
+1. Run `npx @humanwhocodes/crosspost --twitter-auth --twitter-token-file twitter-tokens.json`.
+1. Open the URL that Crosspost prints, log in with the account you want to post from, and authorize the app.
+
+Crosspost requests the `tweet.read`, `tweet.write`, `users.read`, `media.write`, and `offline.access` scopes and saves an access token and a refresh token to the token file. To use a different callback URL, add it to your app and pass it with `--twitter-redirect-uri`.
+
+**Important:** Keep the token file private and don't commit it.
+
+The access token expires after two hours. When you post with a token file, Crosspost refreshes the access token when needed and saves the new tokens to the file before posting. Twitter replaces the refresh token every time it's used, so always keep the latest token file. To refresh the tokens without posting, use `--twitter-refresh`.
+
+**Important:** Don't use the same token file in several Crosspost processes at the same time, such as two posts in parallel or a post while the MCP server is running. A refresh token works only once, so a process that still has the old one can't refresh.
+
+If you only have an access token, you can set `TWITTER_ACCESS_TOKEN` instead. It isn't refreshed, so you'll need a new one when it expires.
+
+#### Using Twitter in GitHub Actions
+
+Because the refresh token changes every time it's used, a workflow needs to save the new tokens before posting. For example, you can store the contents of the token file in a `TWITTER_TOKENS` secret of a `twitter` environment:
+
+```shell
+gh secret set TWITTER_TOKENS --env twitter < twitter-tokens.json
+```
+
+Then create a fine-grained personal access token with read and write access to the repository's environments, store it as `TWITTER_TOKENS_WRITE_TOKEN`, and save the new tokens with it before posting:
+
+```yaml
+jobs:
+    post:
+        runs-on: ubuntu-latest
+        environment: twitter
+        # only one job at a time can use the refresh token
+        concurrency:
+            group: twitter-tokens
+            cancel-in-progress: false
+        steps:
+            - name: Post to Twitter
+              env:
+                  GH_TOKEN: ${{ secrets.TWITTER_TOKENS_WRITE_TOKEN }}
+                  TWITTER_CLIENT_ID: ${{ secrets.TWITTER_CLIENT_ID }}
+                  TWITTER_CLIENT_SECRET: ${{ secrets.TWITTER_CLIENT_SECRET }}
+                  TWITTER_TOKENS: ${{ secrets.TWITTER_TOKENS }}
+                  TWITTER_TOKEN_FILE: ${{ runner.temp }}/twitter-tokens.json
+              run: |
+                  umask 077
+                  printf '%s' "$TWITTER_TOKENS" > "$TWITTER_TOKEN_FILE"
+                  # save the unchanged tokens first to check that the secret can be updated
+                  gh secret set TWITTER_TOKENS --env twitter --repo "$GITHUB_REPOSITORY" < "$TWITTER_TOKEN_FILE"
+                  npx @humanwhocodes/crosspost --twitter-refresh
+                  gh secret set TWITTER_TOKENS --env twitter --repo "$GITHUB_REPOSITORY" < "$TWITTER_TOKEN_FILE"
+                  npx @humanwhocodes/crosspost -t "Hello from GitHub Actions!"
+```
+
+If saving the secret fails after the refresh, the stored refresh token no longer works and you'll need to run `--twitter-auth` again.
+
+#### Using OAuth 1.0a
+
+Existing apps can still use OAuth 1.0a. In the API, pass these options instead:
+
+```js
+const twitter = new TwitterStrategy({
+	accessTokenKey: "access-token-key",
+	accessTokenSecret: "access-token-secret",
+	apiConsumerKey: "api-consumer-key",
+	apiConsumerSecret: "api-consumer-secret",
+});
+```
+
+To create an OAuth 1.0a app, follow [these instructions](https://humanwhocodes.com/blog/2023/04/automating-tweets-v2-api/).
 
 Generally speaking, if you are creating an app to automate your own posts, you'll be able to use it for free so long as you're not posting a large number of times per day.
 
