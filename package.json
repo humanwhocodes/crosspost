@@ -79,7 +79,7 @@
     "@types/mocha": "^10.0.3",
     "@types/node": "^26.0.0",
     "@types/ws": "^8.18.1",
-    "chai": "^5.1.2",
+    "chai": "^6.0.0",
     "cross-env": "^7.0.3",
     "eslint": "^9.0.0",
     "lint-staged": "15.5.2",
