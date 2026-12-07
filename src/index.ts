@@ -30,6 +30,10 @@ export {
 export {
 	TwitterStrategy,
 	TwitterOptions,
+	TwitterOAuth1Options,
+	TwitterOAuth2AccessOptions,
+	TwitterOAuth2RefreshOptions,
+	TwitterOAuth2Tokens,
 	TwitterMediaIdArray,
 } from "./strategies/twitter.js";
 
